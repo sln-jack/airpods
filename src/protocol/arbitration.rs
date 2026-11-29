@@ -75,6 +75,19 @@ pub enum Event<'a> {
     },
 }
 
+impl Event<'_> {
+    pub fn yields_media_to_peer(&self, local: Address) -> bool {
+        match self {
+            Self::AudioSource { host, activity: 1 | 2 } => *host != local,
+            Self::Ownership(0) => true,
+            Self::Relay { incoming: true, fields, .. } => {
+                fields.get("audioRoutingSetOwnershipToFalse") == Some(&Scalar::Bool(true))
+            }
+            _ => false,
+        }
+    }
+}
+
 #[derive(Clone, Copy, PartialEq)]
 pub enum Scalar<'a> {
     Text(&'a str),
@@ -258,6 +271,18 @@ impl fmt::Display for Event<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn relinquish_on_remote_media_or_loss_but_allow_local_and_idle_reports() {
+        let local = Address([2, 0, 0, 0, 0, 1]);
+        let phone = Address([2, 0, 0, 0, 0, 2]);
+        assert!(Event::AudioSource { host: phone, activity: 2 }.yields_media_to_peer(local));
+        assert!(Event::AudioSource { host: phone, activity: 1 }.yields_media_to_peer(local));
+        assert!(!Event::AudioSource { host: phone, activity: 0 }.yields_media_to_peer(local));
+        assert!(!Event::AudioSource { host: local, activity: 2 }.yields_media_to_peer(local));
+        assert!(Event::Ownership(0).yields_media_to_peer(local));
+        assert!(!Event::Ownership(1).yields_media_to_peer(local));
+    }
 
     #[test]
     fn table_addresses_and_ownership_flags() {

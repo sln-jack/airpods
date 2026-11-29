@@ -84,7 +84,8 @@ pub mod headers {
 
 // Magic pairing
 pub mod magic_pairing {
-    pub const REQUEST_KEYS: [u8; 7] = hex!("0400040030000500");
+    pub const REQUEST_KEYS: [u8; 8] = hex!("0400040030000500");
+    pub const REQUEST_IRK: [u8; 8] = hex!("0400040030000100");
 }
 
 // Helper to check if data starts with a header

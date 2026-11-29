@@ -3,6 +3,7 @@
 
 pub mod eld;
 pub mod mic;
+pub(crate) mod players;
 pub mod pw;
 pub mod sink;
 

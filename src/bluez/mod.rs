@@ -1,5 +1,6 @@
 pub mod a2dp;
 pub mod multipoint;
+pub mod presence;
 
 use anyhow::{Context, Result};
 use bluer::Address;

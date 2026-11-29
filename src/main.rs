@@ -33,9 +33,9 @@ struct Cli {
 enum Commands {
     /// Run the AirPods daemon
     Daemon {
-        /// Enable shared-link recovery, desktop routing announcements and host priority.
-        #[arg(long)]
-        multipoint: bool,
+        // Accepted by older service files and launch scripts. Handoff is always enabled.
+        #[arg(long = "multipoint", hide = true)]
+        _legacy_multipoint: bool,
     },
     /// Start pairing mode
     Pair,
@@ -61,7 +61,7 @@ enum ConnectionState {
 
 // Daemon state
 struct DaemonState {
-    multipoint_address: Option<Address>,
+    local_address: Address,
     device_state: Arc<RwLock<DeviceState>>,
     connection_state: Arc<RwLock<ConnectionState>>,
     l2cap_connection: Arc<RwLock<Option<l2cap::Connection>>>,
@@ -74,10 +74,10 @@ struct DaemonState {
 }
 
 impl DaemonState {
-    fn new(multipoint_address: Option<Address>) -> Self {
+    fn new(local_address: Address) -> Self {
         let (shutdown_tx, _) = broadcast::channel(1);
         Self {
-            multipoint_address,
+            local_address,
             device_state: Arc::new(RwLock::new(DeviceState::default())),
             connection_state: Arc::new(RwLock::new(ConnectionState::Disconnected)),
             l2cap_connection: Arc::new(RwLock::new(None)),
@@ -101,10 +101,13 @@ async fn handle_packet(
     state: &DaemonState,
     priority: &mut arbitration::PriorityList,
     admission: &mut bluez::multipoint::Admission,
+    trusted_peer: Option<Address>,
     data: &[u8],
 ) {
     let packet_type = parse::identify_packet(data);
-    tracing::debug!("<- {:?} {}", packet_type, hex::encode(data));
+    if packet_type != parse::PacketType::MagicKeys {
+        tracing::debug!("<- {:?} {}", packet_type, hex::encode(data));
+    }
 
     if packet_type == parse::PacketType::Arbitration {
         let event = match arbitration::decode(data) {
@@ -115,8 +118,13 @@ async fn handle_packet(
             }
         };
         info!("Arbitration {event}");
-        let Some(local) = state.multipoint_address else { return };
+        let local = state.local_address;
         admission.observe(local, &event);
+        if event.yields_media_to_peer(local) {
+            if let Some(playback) = state.a2dp.get() {
+                playback.yield_to_peer();
+            }
+        }
         let arbitration::Event::Table { hosts, .. } = event else { return };
         let Some(packet) = priority.update(local, &hosts, Instant::now()) else { return };
         if let Some(conn) = state.l2cap_connection.write().await.as_mut() {
@@ -154,10 +162,13 @@ async fn handle_packet(
                         Ok(()) => info!("Arbitration requested device table"),
                         Err(e) => warn!("Arbitration table request failed: {e}"),
                     }
-                    if state.multipoint_address.is_some() {
-                        if let Err(e) = send_packet(conn, &packets::connection::ROUTING_DESKTOP_HIGH).await {
-                            warn!("Desktop smart-routing announcement failed: {e}");
+                    if trusted_peer.is_some() {
+                        if let Err(e) = send_packet(conn, &packets::magic_pairing::REQUEST_IRK).await {
+                            warn!("Could not request the paired proximity identity: {e}");
                         }
+                    }
+                    if let Err(e) = send_packet(conn, &packets::connection::ROUTING_DESKTOP_HIGH).await {
+                        warn!("Desktop smart-routing announcement failed: {e}");
                     }
                 }
                 *conn_state = ConnectionState::Connected;
@@ -212,6 +223,11 @@ async fn handle_packet(
         }
 
         parse::PacketType::MagicKeys => {
+            if let (Some(addr), Some(irk)) = (trusted_peer, parse::proximity_irk(data)) {
+                if let Err(e) = bluez::presence::remember(state.local_address, addr, &irk) {
+                    warn!("Cannot save the proximity identity for {addr}: {e:#}");
+                }
+            }
             if let Some(keys) = parse::parse_magic_keys(data) {
                 device_state.irk = keys.irk;
                 device_state.enc_key = keys.enc_key;
@@ -225,9 +241,8 @@ async fn handle_packet(
 }
 
 /// Set up playback and the control channel of connected AirPods. Returns
-/// whether the daemon has their playback stream. Only `fresh`ly connected
-/// AirPods are reconnected if that is what it takes to get the stream.
-async fn connect_airpods(state: &DaemonState, session: &Session, mac_address: &str, fresh: bool) -> Result<bool> {
+/// whether the daemon has their playback stream.
+async fn connect_airpods(state: &DaemonState, session: &Session, mac_address: &str) -> Result<bool> {
     info!("Connecting to {}...", mac_address);
     *state.connection_state.write().await = ConnectionState::Connecting;
 
@@ -241,22 +256,11 @@ async fn connect_airpods(state: &DaemonState, session: &Session, mac_address: &s
         let path = format!("/org/bluez/{}/dev_{}", adapter.name(), mac_address.replace(':', "_"));
         // Multipoint must not disconnect a peer or stop WirePlumber merely
         // to make our codec win endpoint selection.
-        let stream = if fresh && state.multipoint_address.is_none() {
-            a2dp.select(&path).await
-        } else {
-            a2dp.configure(&path).await
-        };
-        match stream {
+        match a2dp.configure(&path).await {
             Ok(()) => playback = true,
             Err(e) => warn!("AAC-ELD playback unavailable: {:#}", e),
         }
     }
-    // Only once playback is set up: dropping profiles earlier cancels a
-    // connection that is still in progress.
-    if let Err(e) = bluez::a2dp_only(&device).await {
-        warn!("Failed to set up A2DP-only audio: {}", e);
-    }
-
     // The control channel can take a moment to accept connections.
     const MAX_RETRIES: usize = 5;
     const RETRY_DELAY: Duration = Duration::from_secs(2);
@@ -304,7 +308,7 @@ enum LinkEnd {
     Relink,
 }
 
-async fn recv_loop(state: &DaemonState, fd: RawFd, check_alone: bool) -> Result<LinkEnd> {
+async fn recv_loop(state: &DaemonState, fd: RawFd, check_alone: bool, trusted_peer: Option<Address>) -> Result<LinkEnd> {
     unsafe {
         let flags = libc::fcntl(fd, libc::F_GETFL);
         libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK);
@@ -352,7 +356,7 @@ async fn recv_loop(state: &DaemonState, fd: RawFd, check_alone: bool) -> Result<
             if audio::is_reply(data) {
                 state.mic_reply.notify_one();
             }
-            handle_packet(state, &mut priority, &mut admission, data).await;
+            handle_packet(state, &mut priority, &mut admission, trusted_peer, data).await;
             continue;
         }
         *state.last_audio.lock().unwrap() = Instant::now();
@@ -440,17 +444,15 @@ async fn set_noise_control(state: &DaemonState, mode: NoiseControlMode) -> Resul
     Ok(())
 }
 
-async fn run_daemon(multipoint: bool) -> Result<()> {
+async fn run_daemon() -> Result<()> {
     info!("AirPods daemon starting...");
 
     // Initialize BlueZ session
     let session = Session::new().await?;
     let adapter = bluez::get_default_adapter(&session).await?;
 
-    let local_address = adapter.address().await;
-    if let Ok(address) = &local_address {
-        info!("Arbitration local adapter {} address={address}", adapter.name());
-    }
+    let local_address = adapter.address().await?;
+    info!("Arbitration local adapter {} address={local_address}", adapter.name());
 
     let modalias = adapter.modalias().await;
     let primary_is_apple = match &modalias {
@@ -462,22 +464,23 @@ async fn run_daemon(multipoint: bool) -> Result<()> {
         Ok(None) => { info!("Arbitration local Device ID unavailable"); false }
         Err(e) => { warn!("Arbitration could not read local Device ID: {e}"); false }
     };
-    let mut identity = None;
-    let multipoint_address = if multipoint {
-        let local = local_address?;
-        if primary_is_apple {
-            info!("Multipoint using BlueZ's primary Apple Device ID");
-        } else {
-            identity = Some(bluez::multipoint::register(&session).await?);
-            info!("Multipoint SDP identity registered as an additional Device ID");
-        }
-        Some(local)
-    } else {
+    let mut identity = if primary_is_apple {
         None
+    } else {
+        match bluez::multipoint::register(&session).await {
+            Ok(profile) => {
+                info!("Multipoint SDP identity registered as an additional Device ID");
+                Some(profile)
+            }
+            Err(e) => {
+                warn!("Could not advertise the supplemental Device ID: {e:#}");
+                None
+            }
+        }
     };
-    let state = Arc::new(DaemonState::new(multipoint_address));
+    let state = Arc::new(DaemonState::new(local_address));
 
-    match bluez::a2dp::A2dp::register_with_multipoint(adapter.name(), multipoint).await {
+    match bluez::a2dp::A2dp::register(adapter.name()).await {
         Ok(a2dp) => drop(state.a2dp.set(a2dp)),
         Err(e) => warn!("AAC-ELD playback unavailable: {:#}", e),
     }
@@ -540,6 +543,7 @@ async fn run_daemon(multipoint: bool) -> Result<()> {
 
     info!("Daemon ready. D-Bus service: {}", dbus_service::SERVICE_NAME);
 
+    tokio::spawn(bluez::presence::watch(adapter.clone(), local_address));
     tokio::spawn(follow(state.clone(), session.clone(), adapter.clone()));
     tokio::spawn(mic_monitor(state.clone()));
 
@@ -565,32 +569,32 @@ async fn run_daemon(multipoint: bool) -> Result<()> {
 
 /// Stay attached to the AirPods for as long as the daemon runs: set up audio
 /// and the control channel whenever they connect, and again if either drops.
-/// Connecting them is left to the AirPods and the user, so that the daemon
-/// never takes them from another device.
+/// The presence watcher independently requests the paired link on a nearby opening.
 async fn follow(state: Arc<DaemonState>, session: Session, adapter: bluer::Adapter) {
     const RETRY_DELAY: Duration = Duration::from_secs(2);
     let mut changes = match bluez::connection_changes().await {
         Ok(changes) => Box::pin(changes),
         Err(e) => return error!("Cannot watch for AirPods: {:#}", e),
     };
-    let mut fresh = true;
     let mut checked = HashSet::new();
     loop {
         let Ok(Some(airpods)) = bluez::find_connected_airpods(&adapter).await else {
-            fresh = true;
             changes.next().await;
             continue;
         };
         info!("AirPods connected: {}", airpods.name);
-        let attached = connect_airpods(&state, &session, &airpods.address.to_string(), fresh).await;
-        fresh = false;
+        let attached = connect_airpods(&state, &session, &airpods.address.to_string()).await;
         let mut relink = false;
         if let Ok(playback) = attached {
             let fd = state.l2cap_connection.read().await.as_ref().map(|c| c.fd());
             let a2dp = state.a2dp.get().filter(|_| playback);
-            let check_alone = playback && state.multipoint_address.is_some() && checked.insert(airpods.address);
+            let check_alone = playback && checked.insert(airpods.address);
+            let trusted_peer = match adapter.device(airpods.address) {
+                Ok(d) if d.is_paired().await.unwrap_or(false) && d.is_trusted().await.unwrap_or(false) => Some(airpods.address),
+                _ => None,
+            };
             tokio::select! {
-                Some(end) = OptionFuture::from(fd.map(|fd| recv_loop(&state, fd, check_alone))) => match end {
+                Some(end) = OptionFuture::from(fd.map(|fd| recv_loop(&state, fd, check_alone, trusted_peer))) => match end {
                     Ok(LinkEnd::Relink) => relink = true,
                     Ok(LinkEnd::Closed) => info!("Control channel closed"),
                     Err(e) => warn!("L2CAP error: {e}"),
@@ -780,7 +784,7 @@ async fn main() -> Result<()> {
     let cli = Cli::parse();
 
     match cli.command {
-        Commands::Daemon { multipoint } => run_daemon(multipoint).await,
+        Commands::Daemon { .. } => run_daemon().await,
         Commands::Pair => cmd_pair().await,
         Commands::Up => connect_paired(&default_adapter().await?).await,
         Commands::Down => disconnect_connected(&default_adapter().await?).await,

@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::{Context, Result};
-use futures::StreamExt;
+use futures::{future::OptionFuture, StreamExt};
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 use zbus::zvariant::{ObjectPath, OwnedFd, OwnedObjectPath, OwnedValue, Value};
@@ -46,6 +46,7 @@ trait MediaTransport {
 #[derive(Default)]
 struct Shared {
     multipoint: bool,
+    peer_takeover: watch::Sender<u64>,
     playing: Mutex<Option<JoinHandle<()>>>,
     /// Whether BlueZ has a stream configured on the endpoint.
     configured: watch::Sender<bool>,
@@ -114,6 +115,11 @@ async fn play(conn: Connection, path: OwnedObjectPath, shared: &Shared) -> Resul
 
     let wake = sink.changed();
     let mut suspend = shared.suspend.subscribe();
+    let mut peer = shared.peer_takeover.subscribe();
+    let mut inputs = shared.multipoint.then(|| crate::audio::players::Inputs::monitor(&sink));
+    let mut paused_streams = inputs.as_ref().map(|i| i.paused_streams());
+    let mut fresh_play = None;
+    let mut graph_stopped = false;
     let mut state = transport.receive_state_changed().await;
     let mut reported = transport.receive_volume_changed().await;
     if let Ok(volume) = transport.volume().await {
@@ -128,7 +134,14 @@ async fn play(conn: Connection, path: OwnedObjectPath, shared: &Shared) -> Resul
         // Announce the acquisition before checking for a suspension request,
         // so that `A2dp::suspend` can't miss one in progress.
         let streaming = sink.streaming();
-        let demand = streaming && (!shared.multipoint || acquired || sink.has_buffered_audio());
+        if fresh_play.is_some() && !streaming {
+            graph_stopped = true;
+        }
+        if fresh_play.is_some() && streaming && graph_stopped && !inputs.as_ref().is_some_and(|i| i.available()) {
+            fresh_play = None;
+            sink.set_probe(true);
+        }
+        let demand = streaming && fresh_play.is_none() && (!shared.multipoint || acquired || sink.has_buffered_audio());
         if demand {
             shared.held.send_replace(true);
         }
@@ -148,10 +161,9 @@ async fn play(conn: Connection, path: OwnedObjectPath, shared: &Shared) -> Resul
                     tracing::warn!("acquiring the transport: {}", e);
                     shared.held.send_replace(false);
                     tokio::time::sleep(RETRY).await;
-                    continue;
                 }
             }
-        } else if !streaming || suspended {
+        } else if !streaming || suspended || fresh_play.is_some() {
             sink.clear_transport();
             if acquired {
                 tracing::debug!("releasing the transport");
@@ -164,12 +176,35 @@ async fn play(conn: Connection, path: OwnedObjectPath, shared: &Shared) -> Resul
         shared.held.send_replace(acquired);
 
         tokio::select! {
-            _ = cycle.tick(), if acquired || (shared.multipoint && streaming && !suspended) => sink.cycle(),
+            _ = cycle.tick(), if acquired || (shared.multipoint && streaming && !suspended && fresh_play.is_none()) => sink.cycle(),
+            Some(Ok(())) = OptionFuture::from(paused_streams.as_mut().map(|rx| rx.changed())) => {
+                let held = paused_streams.as_mut().unwrap().borrow_and_update();
+                let serials = held.iter().map(u32::to_string).collect::<Vec<_>>().join(" ");
+                sink.set_policy_property(c"airpods.handoff.paused", &serials);
+            }
             _ = wake.notified() => {}
             _ = suspend.changed() => {}
+            Ok(()) = peer.changed(), if shared.multipoint => {
+                if fresh_play.is_none() {
+                    tracing::info!("Relinquishing AAC-ELD playback to the other host");
+                    graph_stopped = !sink.streaming();
+                    sink.set_probe(false);
+                    fresh_play = inputs.as_mut().map(|i| Box::pin(i.after_takeover()));
+                }
+            }
+            Some(()) = OptionFuture::from(fresh_play.as_mut()) => {
+                fresh_play = None;
+                sink.set_probe(true);
+            }
             Some(change) = state.next() => match change.get().await.as_deref() {
                 Ok("active") => active = acquired,
                 Ok("idle") if active => {
+                    // A remote AVDTP Suspend can precede its AACP report.
+                    if shared.multipoint && !*suspend.borrow() && sink.streaming() && fresh_play.is_none() {
+                        graph_stopped = false;
+                        sink.set_probe(false);
+                        fresh_play = inputs.as_mut().map(|i| Box::pin(i.after_takeover()));
+                    }
                     sink.clear_transport();
                     (acquired, active) = (false, false);
                 }
@@ -226,7 +261,7 @@ impl A2dp {
     /// Register the AAC-ELD endpoint on `adapter` (e.g. "hci0"), and again
     /// whenever BlueZ restarts.
     pub async fn register(adapter: &str) -> Result<Self> {
-        Self::register_with_multipoint(adapter, false).await
+        Self::register_with_multipoint(adapter, true).await
     }
 
     pub async fn register_with_multipoint(adapter: &str, multipoint: bool) -> Result<Self> {
@@ -267,6 +302,10 @@ impl A2dp {
     pub async fn suspend(&self) {
         self.shared.suspend.send_replace(true);
         let _ = self.shared.held.subscribe().wait_for(|held| !held).await;
+    }
+
+    pub fn yield_to_peer(&self) {
+        self.shared.peer_takeover.send_modify(|n| *n = n.wrapping_add(1));
     }
 
     /// Includes acquisition in progress and a microphone transition.
@@ -340,14 +379,23 @@ impl A2dp {
 
     /// Ask BlueZ to configure the device's AAC-ELD endpoint with ours.
     pub async fn configure(&self, device: &str) -> Result<()> {
+        // BlueZ may configure us itself while endpoint discovery or our outgoing
+        // D-Bus request is still pending. The control channel can start immediately.
+        let mut configured = self.shared.configured.subscribe();
+        tokio::select! {
+            biased;
+            Ok(_) = configured.wait_for(|ready| *ready) => Ok(()),
+            result = self.request_configuration(device) => result,
+        }
+    }
+
+    async fn request_configuration(&self, device: &str) -> Result<()> {
         let manager = self.objects().await?;
         // The device's endpoints appear as BlueZ discovers them, which can
         // be after it reports the device connected.
         let mut added = manager.receive_interfaces_added().await?;
+        let deadline = tokio::time::Instant::now() + SETUP;
         let remote = loop {
-            if *self.shared.configured.borrow() {
-                return Ok(());
-            }
             let objects = manager.get_managed_objects().await?;
             let remote = objects.into_iter().find(|(path, interfaces)| {
                 path.starts_with(device)
@@ -361,7 +409,8 @@ impl A2dp {
             if let Some((path, _)) = remote {
                 break path;
             }
-            tokio::time::timeout(SETUP, added.next()).await.ok().context("device does not offer AAC-ELD")?;
+            tokio::time::timeout_at(deadline, added.next()).await.context("device does not offer AAC-ELD")?
+                .context("BlueZ endpoint discovery ended")?;
         };
 
         let properties: HashMap<&str, Value> = HashMap::from([("Capabilities", CONFIGURATION.to_vec().into())]);
@@ -378,3 +427,6 @@ impl A2dp {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod tests;

@@ -73,6 +73,11 @@ pub struct SpaChunk {
     pub flags: i32,
 }
 
+#[repr(C)]
+struct DictItem { key: *const c_char, value: *const c_char }
+#[repr(C)]
+struct Dict { flags: u32, count: u32, items: *const DictItem }
+
 #[link(name = "pipewire-0.3")]
 extern "C" {
     fn pw_init(argc: *mut c_int, argv: *mut *mut *mut c_char);
@@ -99,6 +104,7 @@ extern "C" {
         params: *const *const u32,
         n_params: u32,
     ) -> c_int;
+    fn pw_stream_update_properties(s: *mut c_void, props: *const Dict) -> c_int;
     fn pw_stream_destroy(s: *mut c_void);
     pub fn pw_stream_dequeue_buffer(s: *mut c_void) -> *mut PwBuffer;
     pub fn pw_stream_queue_buffer(s: *mut c_void, b: *mut PwBuffer) -> c_int;
@@ -175,6 +181,12 @@ impl Stream {
         let flags = FLAG_MAP_BUFFERS | FLAG_RT_PROCESS;
         pw_stream_connect(self.ptr, direction, ID_ANY, flags, params.as_ptr(), 1) >= 0
             && pw_thread_loop_start(self.thread_loop) >= 0
+    }
+
+    pub fn set_property(&self, key: &std::ffi::CStr, value: &std::ffi::CStr) {
+        let item = DictItem { key: key.as_ptr(), value: value.as_ptr() };
+        let dict = Dict { flags: 0, count: 1, items: &item };
+        self.locked(|| unsafe { pw_stream_update_properties(self.ptr, &dict) });
     }
 
     /// Run `f` holding the loop lock, as stream calls from other threads require.

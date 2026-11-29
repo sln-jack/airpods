@@ -39,7 +39,7 @@ pub fn identify_packet(data: &[u8]) -> PacketType {
     if packets::starts_with(data, &headers::METADATA) {
         return PacketType::Metadata;
     }
-    if packets::starts_with(data, &headers::MAGIC_KEYS) {
+    if data.starts_with(&headers::MAGIC_KEYS[..6]) {
         return PacketType::MagicKeys;
     }
     if packets::starts_with(data, &headers::CONVERSATIONAL_AWARENESS) {
@@ -254,6 +254,20 @@ pub fn parse_metadata(data: &[u8]) -> Option<MetadataInfo> {
 pub struct MagicKeys {
     pub irk: [u8; 16],
     pub enc_key: [u8; 16],
+}
+
+/// AACP 0x31 can return a single requested proximity key or several TLVs.
+pub fn proximity_irk(data: &[u8]) -> Option<[u8; 16]> {
+    let (&count, mut fields) = data.strip_prefix(&headers::MAGIC_KEYS[..6])?.split_first()?;
+    let mut identity = None;
+    for _ in 0..count {
+        let header = fields.get(..4)?;
+        let len = u16::from_le_bytes([header[2], header[3]]) as usize;
+        let value = fields.get(4..4 + len)?;
+        if header[..2] == [1, 0] { identity = Some(value.try_into().ok()?); }
+        fields = &fields[4 + len..];
+    }
+    identity
 }
 
 pub fn parse_magic_keys(data: &[u8]) -> Option<MagicKeys> {

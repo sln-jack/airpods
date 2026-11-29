@@ -182,6 +182,12 @@ impl Sink {
         !self.shared.out.lock().unwrap().pcm.is_empty()
     }
 
+    pub(crate) fn set_probe(&self, enabled: bool) {
+        let mut out = self.shared.out.lock().unwrap();
+        out.probe = enabled;
+        out.pcm.clear();
+    }
+
     /// Notified on graph changes and the first non-silent buffer.
     pub fn changed(&self) -> Arc<Notify> {
         self.shared.changed.clone()
@@ -204,6 +210,10 @@ impl Sink {
         let mut out = self.shared.out.lock().unwrap();
         out.tx = None;
         out.pcm.clear();
+    }
+
+    pub(crate) fn set_policy_property(&self, key: &std::ffi::CStr, value: &str) {
+        self.stream.set_property(key, &std::ffi::CString::new(value).expect("numeric handoff property"));
     }
 
     /// Run one graph cycle to sample PCM or feed an acquired transport.

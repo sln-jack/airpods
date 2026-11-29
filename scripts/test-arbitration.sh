@@ -28,7 +28,7 @@ if busctl --user call org.freedesktop.DBus /org/freedesktop/DBus org.freedesktop
     echo "An independently launched AirPods daemon is running. Stop that copy and rerun." >&2
     exit 1
 fi
-RUST_LOG=info "$bin" daemon --multipoint >>"$log" 2>&1 &
+RUST_LOG=info "$bin" daemon >>"$log" 2>&1 &
 pid=$!
 for ((i=0; i<100; i++)); do
     grep -q 'Daemon ready' "$log" && break

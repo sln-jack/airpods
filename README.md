@@ -53,31 +53,24 @@ sudo cp target/release/airpods /usr/local/bin/
 
 # Install systemd service (optional)
 mkdir -p ~/.config/systemd/user/
-cp airpods.service ~/.config/systemd/user/
+sed 's|@CMAKE_INSTALL_PREFIX@|/usr/local|g' linux/airpods.service.in > ~/.config/systemd/user/airpods.service
+systemctl --user daemon-reload
 systemctl --user enable --now airpods
 ```
 
 ### WirePlumber
 
-The daemon provides the AirPods' sink and source itself, so WirePlumber's
-Bluetooth monitor has to be off. Left on, it adds a second, HFP-only "AirPods"
-sink and source, and takes the playback stream on connect, which the daemon
-can only win back by reconnecting the AirPods.
+The daemon supplies the stereo AAC-ELD sink (`airpods_output`) and the high-resolution microphone (`airpods_input`). WirePlumber can also expose the same pair as a mono hands-free headset. A saved default pointing to that headset sends music over the call transport and can interrupt audio on another host.
 
-WirePlumber 0.4, in `~/.config/wireplumber/bluetooth.lua.d/51-no-bluez.lua`:
+With WirePlumber 0.5+, reserve this pair for the daemon. Substitute its Bluetooth address:
 
-```lua
-bluez_monitor.enabled = false
+```sh
+./scripts/configure-wireplumber.sh AA:BB:CC:DD:EE:FF
 ```
 
-WirePlumber 0.5+, in `~/.config/wireplumber/wireplumber.conf.d/51-no-bluez.conf`:
+This installs a per-device rule and restarts the user’s WirePlumber service when the rule changes. Other Bluetooth devices continue to use WirePlumber. BlueZ still handles hands-free signaling for the AirPods. Playback and recording for this pair require the daemon while the rule is installed. Remove the matching `80-airpods-*.conf` file from `~/.config/wireplumber/wireplumber.conf.d/` and restart WirePlumber to return this pair to the system audio graph.
 
-```
-wireplumber.profiles = { main = { monitor.bluez = disabled } }
-```
-
-Then `systemctl --user restart wireplumber`. Other Bluetooth audio devices
-stop appearing in PipeWire.
+On legacy WirePlumber 0.4, the existing system-wide alternative is `bluez_monitor.enabled = false` in `~/.config/wireplumber/bluetooth.lua.d/51-no-bluez.lua`. This disables WirePlumber Bluetooth audio for every device.
 
 ## Usage
 
@@ -93,7 +86,11 @@ The daemon will:
 3. Set up audio and the control channel whenever paired AirPods connect
 4. Manage L2CAP communication and state
 
-It never connects the AirPods on its own, so it won't take them from a phone.
+The daemon watches fresh Bluetooth LE advertisements. Opening your paired AirPods nearby, or arriving at the desk already wearing them, can bring Linux onto the Classic link while the iPhone keeps playing. The daemon logs the reason for the join. Both hosts reaching `connected(2)` in the AirPods’ arbitration table confirms shared admission.
+
+If the Bluetooth link timed out while you walked away, the next nearby worn-bud report can reconnect immediately. Desktop Play also requests the connection when AirPods are your saved default, PipeWire has temporarily switched to another sink, and exactly one trusted AirPods pair is available in BlueZ. A new or resumed media stream can trigger this path. Explicit speaker selections and notification streams do not trigger this reconnect.
+
+The daemon learns the buds’ private advertisement identity over the paired Linux connection and saves it in a user-only file under `$XDG_STATE_HOME/airpods` (default `~/.local/state/airpods`). An existing bond without a saved identity can enroll when a nearby advertisement matches exactly one trusted pair’s Apple product ID. That first advertisement identifies a model. Linux directs the connection to the address already in its bond database. With multiple unenrolled pairs of the same model, connect the intended pair once to learn its identity. `airpods up` remains available for manual connection.
 
 ### Connect and disconnect
 
@@ -104,11 +101,15 @@ airpods down    # Disconnect them
 
 ### Multipoint
 
-Start `airpods daemon --multipoint` before connecting the AirPods. It uses a primary Apple Device ID if BlueZ already has one. Otherwise, it publishes a supplemental Apple Device ID visible to other Bluetooth peers for the life of the daemon.
+Automatic switching is enabled by default in `airpods daemon` and the user service. Start the daemon before connecting the AirPods. It uses a primary Apple Device ID if BlueZ already has one. Otherwise, it publishes a supplemental Apple Device ID visible to other Bluetooth peers for the life of the daemon.
 
 The daemon sends the desktop smart-routing announcement seen on macOS and waits for non-silent PCM before starting playback. If Linux is the sole connected host with a bud worn and the buds report an idle audio source for six seconds, it can reconnect once per pair per daemon run. A peer joining, a reported audio source, local playback or recording can suppress the attempt.
 
-When both hosts reach state 2, the daemon sends the AACP priority list (`0x14`) if either entry lacks the listed bit. The last-playing host goes first when known. Look for `Arbitration sent priority list`, followed by a table showing `listed=true` for both devices. End-to-end playback takeover remains unverified. [Capture findings and frame numbers](docs/multipoint-captures.md)
+When both hosts reach state 2, the daemon sends the AACP priority list (`0x14`) if either entry lacks the listed bit. The last-playing host goes first when known. Look for `Arbitration sent priority list`, followed by a table showing `listed=true` for both devices. A remote media or call source, an ownership-loss message, or remote transport suspension can relinquish Linux playback. During handoff the daemon pauses the individual PipeWire streams feeding the AirPods and sends Pause to their MPRIS players, including players that use audio helper processes. Starting a different player leaves the previous stream paused. Pressing Play on the same player, opening a new media stream or uncorking one can request the AirPods again. Streams tagged as notifications do not request them back during handoff.
+
+Individual stream control uses `pipewire-pulse`, `pactl` and WirePlumber’s `wpexec`. When stream controls are unavailable, the daemon can still hold the AirPods graph until fresh playback. An application with its own video or live clock controls its timeline. An application without MPRIS that keeps the same stream open must signal a pause and resume to the audio server, reopen its stream, or move it to another output to resume.
+
+Run `scripts/test-handoff-audio.sh` on Linux to exercise these transitions with a private PipeWire graph, a mock Bluetooth transport and FFmpeg with ALSA output. [Capture findings and frame numbers](docs/multipoint-captures.md)
 
 ### Capture an automatic switching diagnostic
 
@@ -119,7 +120,7 @@ cargo build --release
 ./scripts/test-arbitration.sh
 ```
 
-The helper runs the local build with `--multipoint`, calls `airpods up` once, and saves the device table, ownership reports, and relays in the log path it prints. Leave playback and the iPhone output picker alone during initial admission and the guarded reconnect. The table records whether the iPhone joined on its own. Press Ctrl-C on Linux when finished. The helper temporarily stops an active user `airpods.service` and restores it on exit.
+The helper runs the local daemon, calls `airpods up` once, and saves the device table, ownership reports, and relays in the log path it prints. Leave playback and the iPhone output picker alone during initial admission and the guarded reconnect. The table records whether the iPhone joined on its own. Press Ctrl-C on Linux when finished. The helper temporarily stops an active user `airpods.service` and restores it on exit.
 
 ### Pair AirPods
 
