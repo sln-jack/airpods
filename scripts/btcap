@@ -1,0 +1,19 @@
+#!/usr/bin/env bash
+# Foreground HCI capture of the kernel BT monitor channel; Ctrl-C stops it.
+#   btcap               capture into captures/, hourly files
+#   btcap mark <text>   record a timestamped note of something going wrong
+set -eu
+dir="$(cd -- "$(dirname -- "$0")/.." && pwd)/captures"
+mkdir -p "$dir"
+
+if [[ ${1:-} == mark ]]; then
+    shift
+    echo "$(date '+%F %T') $*" >> "$dir/marks.txt"
+    exit
+fi
+
+# Monitor header is adapter(2) opcode(2); opcodes 6/7 are SCO voice data.
+# dumpcap is only executable by group wireshark and holds the capture caps.
+exec sudo -u "$USER" -g wireshark /usr/bin/dumpcap -i bluetooth-monitor \
+    -f "not (link[2:2] == 6 or link[2:2] == 7)" \
+    -b duration:3600 -w "$dir/hci.pcapng"

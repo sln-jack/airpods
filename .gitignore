@@ -7,3 +7,5 @@ CMakeCache.txt
 **/*.rs.bk
 *.pdb
 Cargo.lock
+
+/captures/
