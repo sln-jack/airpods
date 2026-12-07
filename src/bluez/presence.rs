@@ -4,7 +4,7 @@ use aes::{
     Aes128,
 };
 use anyhow::{Context, Result};
-use bluer::{Adapter, Address, DiscoveryFilter, DiscoveryTransport};
+use bluer::{Adapter, Address};
 use futures::StreamExt;
 use std::sync::Arc;
 use std::{
@@ -23,6 +23,10 @@ use zbus::{
 const NEAR_DBM: i16 = -70;
 const ABSENCE: Duration = Duration::from_secs(60);
 const RETRY: Duration = Duration::from_secs(12);
+// The buds advertise about every 100 ms with the case open and every 300 ms
+// while worn, so a short burst each period sees them without holding the radio.
+const SCAN_PERIOD: Duration = Duration::from_secs(1);
+const SCAN_BURST: Duration = Duration::from_millis(300);
 
 fn key_path(adapter: Address, peer: Address) -> Result<PathBuf> {
     let base = std::env::var_os("XDG_STATE_HOME")
@@ -263,17 +267,13 @@ async fn scan(
     let mut disconnects =
         MessageStream::for_match_rule(rule("org.bluez.Device1", "Disconnected"), &bus, Some(32))
             .await?;
-    adapter
-        .set_discovery_filter(DiscoveryFilter {
-            transport: DiscoveryTransport::Le,
-            duplicate_data: true,
-            rssi: Some(NEAR_DBM),
-            ..Default::default()
-        })
-        .await?;
-    let lease = adapter.discover_devices().await?;
-    tokio::pin!(lease);
-    let prefix = format!("/org/bluez/{}/dev_", adapter.name());
+    let adapter_path = format!("/org/bluez/{}", adapter.name());
+    let prefix = format!("{adapter_path}/dev_");
+    let mut burst = tokio::time::interval(SCAN_PERIOD);
+    burst.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let burst_end = tokio::time::sleep(Duration::ZERO);
+    tokio::pin!(burst_end);
+    let mut scanning = false;
     let mut refresh = tokio::time::interval(Duration::from_secs(15));
     refresh.tick().await;
     let mut connecting = JoinSet::new();
@@ -285,7 +285,19 @@ async fn scan(
         let message = tokio::select! {
             msg = changes.next() => msg.context("BlueZ property signals ended")??,
             msg = additions.next() => msg.context("BlueZ discovery signals ended")??,
-            event = lease.next() => { if event.is_none() { anyhow::bail!("LE discovery ended"); } continue; }
+            _ = burst.tick(), if !scanning => {
+                if !any_connected(adapter, &known).await? {
+                    discovery(&bus, &adapter_path, true).await?;
+                    scanning = true;
+                    burst_end.as_mut().reset(tokio::time::Instant::now() + SCAN_BURST);
+                }
+                continue;
+            }
+            _ = &mut burst_end, if scanning => {
+                discovery(&bus, &adapter_path, false).await?;
+                scanning = false;
+                continue;
+            }
             msg = disconnects.next() => {
                 let msg = msg.context("BlueZ disconnect signals ended")??;
                 let header = msg.header();
@@ -349,6 +361,48 @@ async fn scan(
         let (adapter, addr, gate) = (adapter.clone(), pair.addr, gate.clone());
         connecting.spawn(async move { (addr, join(&adapter, addr, reason, &gate).await) });
     }
+}
+
+async fn any_connected(adapter: &Adapter, pairs: &[Pair]) -> Result<bool> {
+    for pair in pairs {
+        if adapter.device(pair.addr)?.is_connected().await? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// BlueZ ties discovery to the calling bus connection and stops it when that
+/// connection closes, so an early return never leaves the radio scanning.
+async fn discovery(bus: &Connection, adapter_path: &str, on: bool) -> Result<()> {
+    let iface = Some("org.bluez.Adapter1");
+    if on {
+        let filter: HashMap<&str, zbus::zvariant::Value> = HashMap::from([
+            ("Transport", "le".into()),
+            ("DuplicateData", true.into()),
+            ("RSSI", NEAR_DBM.into()),
+        ]);
+        bus.call_method(
+            Some("org.bluez"),
+            adapter_path,
+            iface,
+            "SetDiscoveryFilter",
+            &(filter,),
+        )
+        .await?;
+        bus.call_method(
+            Some("org.bluez"),
+            adapter_path,
+            iface,
+            "StartDiscovery",
+            &(),
+        )
+        .await?;
+    } else {
+        bus.call_method(Some("org.bluez"), adapter_path, iface, "StopDiscovery", &())
+            .await?;
+    }
+    Ok(())
 }
 
 async fn join(adapter: &Adapter, addr: Address, reason: &str, gate: &Semaphore) -> bool {
