@@ -29,6 +29,10 @@ const SETUP: Duration = Duration::from_secs(5);
 const RETRY: Duration = Duration::from_millis(200);
 /// How long the AirPods may take to reconnect, a BlueZ restart included.
 const RECONNECT: Duration = Duration::from_secs(15);
+/// How long the stream keeps running through a pause. Restarting it costs
+/// 200-550 ms for the AirPods to leave sniff mode and accept AVDTP Start,
+/// which every play after a pause would pay.
+const PAUSE_HOLD: Duration = Duration::from_secs(30);
 
 #[zbus::proxy(interface = "org.bluez.MediaTransport1", default_service = "org.bluez")]
 trait MediaTransport {
@@ -128,6 +132,7 @@ async fn play(conn: Connection, path: OwnedObjectPath, shared: &Shared) -> Resul
     // Acquired; `active` once BlueZ has confirmed it, so that an "idle" from
     // before the acquisition isn't mistaken for a suspension.
     let (mut acquired, mut active) = (false, false);
+    let mut paused_at = None;
     let mut cycle = tokio::time::interval(sink::CYCLE);
     cycle.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
@@ -141,6 +146,12 @@ async fn play(conn: Connection, path: OwnedObjectPath, shared: &Shared) -> Resul
             fresh_play = None;
             sink.set_probe(true);
         }
+        if acquired && !streaming {
+            paused_at.get_or_insert_with(tokio::time::Instant::now);
+        } else {
+            paused_at = None;
+        }
+        let pause_over = paused_at.is_some_and(|t| t.elapsed() >= PAUSE_HOLD);
         let demand = streaming && fresh_play.is_none() && (!shared.multipoint || acquired || sink.has_buffered_audio());
         if demand {
             shared.held.send_replace(true);
@@ -155,7 +166,7 @@ async fn play(conn: Connection, path: OwnedObjectPath, shared: &Shared) -> Resul
                         let _ = transport.release().await;
                         anyhow::bail!("cannot encode for the acquired transport MTU {mtu}");
                     }
-                    tracing::debug!("transport acquired");
+                    tracing::info!("transport acquired");
                 }
                 Err(e) => {
                     tracing::warn!("acquiring the transport: {}", e);
@@ -163,10 +174,11 @@ async fn play(conn: Connection, path: OwnedObjectPath, shared: &Shared) -> Resul
                     tokio::time::sleep(RETRY).await;
                 }
             }
-        } else if !streaming || suspended || fresh_play.is_some() {
+        } else if (!streaming && (!acquired || pause_over)) || suspended || fresh_play.is_some() {
             sink.clear_transport();
             if acquired {
-                tracing::debug!("releasing the transport");
+                let reason = if suspended { "suspend requested" } else if fresh_play.is_some() { "peer takeover" } else { "paused" };
+                tracing::info!("releasing the transport: {}", reason);
                 if let Err(e) = transport.release().await {
                     tracing::debug!("releasing the transport: {}", e);
                 }
@@ -176,7 +188,10 @@ async fn play(conn: Connection, path: OwnedObjectPath, shared: &Shared) -> Resul
         shared.held.send_replace(acquired);
 
         tokio::select! {
-            _ = cycle.tick(), if acquired || (shared.multipoint && streaming && !suspended && fresh_play.is_none()) => sink.cycle(),
+            _ = cycle.tick(), if acquired || (shared.multipoint && streaming && !suspended && fresh_play.is_none()) => {
+                // A paused graph doesn't run, so the silence is sent directly.
+                if streaming { sink.cycle() } else { sink.send_silence() }
+            }
             Some(Ok(())) = OptionFuture::from(paused_streams.as_mut().map(|rx| rx.changed())) => {
                 let held = paused_streams.as_mut().unwrap().borrow_and_update();
                 let serials = held.iter().map(u32::to_string).collect::<Vec<_>>().join(" ");

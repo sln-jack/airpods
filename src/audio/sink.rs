@@ -37,6 +37,7 @@ const FRAME_HEADER: usize = 4;
 const DELAY: Duration = Duration::from_millis(150);
 /// AVRCP absolute volume range.
 const VOLUME_MAX: f32 = 127.0;
+const SILENCE: [i16; PACKET_PCM] = [0; PACKET_PCM];
 
 struct Tx {
     fd: OwnedFd,
@@ -221,6 +222,14 @@ impl Sink {
         self.stream.locked(|| unsafe { pw::pw_stream_trigger_process(self.stream.ptr) });
     }
 
+    /// Send one packet of silence on an acquired transport.
+    pub fn send_silence(&self) {
+        let mut out = self.shared.out.lock().unwrap();
+        if out.tx.is_some() {
+            out.push(&SILENCE);
+        }
+    }
+
     /// Mirror a volume reported by the device into PipeWire.
     pub fn set_volume(&self, device: u16) {
         if self.shared.volume.swap(device as i32, Ordering::Relaxed) == device as i32 {
@@ -316,8 +325,9 @@ unsafe extern "C" fn on_param_changed(data: *mut c_void, id: u32, param: *const 
     }
 }
 
-unsafe extern "C" fn on_state_changed(data: *mut c_void, _old: c_int, state: c_int, _err: *const c_char) {
+unsafe extern "C" fn on_state_changed(data: *mut c_void, old: c_int, state: c_int, _err: *const c_char) {
     let shared = &*(data as *const Shared);
+    tracing::info!("sink state {} -> {}", pw::state_name(old), pw::state_name(state));
     shared.streaming.store(state == pw::STATE_STREAMING, Ordering::Relaxed);
     shared.changed.notify_one();
 }
@@ -339,11 +349,10 @@ unsafe extern "C" fn on_process(data: *mut c_void) {
             // samples from a previous cycle.
             if chunk.flags & pw::CHUNK_FLAG_EMPTY != 0 {
                 if out.tx.is_some() {
-                    const ZERO: [i16; PACKET_PCM] = [0; PACKET_PCM];
                     for _ in 0..samples / PACKET_PCM {
-                        out.push(&ZERO);
+                        out.push(&SILENCE);
                     }
-                    out.push(&ZERO[..samples % PACKET_PCM]);
+                    out.push(&SILENCE[..samples % PACKET_PCM]);
                 }
             } else {
                 let pcm = std::slice::from_raw_parts(d.data.add(offset as usize) as *const i16, samples);

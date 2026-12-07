@@ -113,6 +113,11 @@ extern "C" {
     pub fn pw_stream_trigger_process(s: *mut c_void) -> c_int;
     /// Takes (id, n_values, values) triples, terminated by a zero id.
     pub fn pw_stream_set_control(s: *mut c_void, id: u32, n_values: u32, values: *const f32, ...) -> c_int;
+    fn pw_stream_state_as_string(state: c_int) -> *const std::os::raw::c_char;
+}
+
+pub fn state_name(state: c_int) -> String {
+    unsafe { std::ffi::CStr::from_ptr(pw_stream_state_as_string(state)) }.to_string_lossy().into_owned()
 }
 
 pub const DIRECTION_INPUT: c_int = 0;
