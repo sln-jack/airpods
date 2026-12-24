@@ -274,7 +274,7 @@ pub struct A2dp {
 
 impl A2dp {
     /// Register the AAC-ELD endpoint on `adapter` (e.g. "hci0"), and again
-    /// whenever BlueZ restarts.
+    /// whenever the adapter reappears.
     pub async fn register(adapter: &str) -> Result<Self> {
         Self::register_with_multipoint(adapter, true).await
     }
@@ -285,27 +285,26 @@ impl A2dp {
         conn.object_server()
             .at(ENDPOINT, Endpoint { conn: conn.clone(), shared: shared.clone() })
             .await?;
+        let manager = zbus::fdo::ObjectManagerProxy::builder(&conn).destination("org.bluez")?.path("/")?.build().await?;
+        let mut added = manager.receive_interfaces_added().await?;
         register_endpoint(&conn, adapter).await?;
 
-        let mut owners = zbus::fdo::DBusProxy::new(&conn)
-            .await?
-            .receive_name_owner_changed_with_args(&[(0, "org.bluez")])
-            .await?;
-        let (bus, state, adapter) = (conn.clone(), shared.clone(), adapter.to_string());
+        // BlueZ forgets the endpoint whenever the adapter goes away: on a BlueZ
+        // restart and on a controller reset alike.
+        let (bus, state, adapter_path) = (conn.clone(), shared.clone(), format!("/org/bluez/{adapter}"));
+        let adapter = adapter.to_string();
         tokio::spawn(async move {
-            while let Some(change) = owners.next().await {
-                state.stop();
-                if !change.args().is_ok_and(|args| args.new_owner().is_some()) {
+            while let Some(signal) = added.next().await {
+                let Ok(args) = signal.args() else { continue };
+                if args.object_path().as_str() != adapter_path
+                    || !args.interfaces_and_properties().contains_key("org.bluez.Media1")
+                {
                     continue;
                 }
-                // The adapter takes a moment to appear.
-                let registered = tokio::time::timeout(SETUP, async {
-                    while register_endpoint(&bus, &adapter).await.is_err() {
-                        tokio::time::sleep(RETRY).await;
-                    }
-                });
-                if registered.await.is_err() {
-                    tracing::warn!("could not register the A2DP endpoint with the restarted BlueZ");
+                state.stop();
+                match register_endpoint(&bus, &adapter).await {
+                    Ok(()) => tracing::info!("A2DP endpoint registered again on {adapter}"),
+                    Err(e) => tracing::warn!("{e:#}"),
                 }
             }
         });
@@ -321,11 +320,6 @@ impl A2dp {
 
     pub fn yield_to_peer(&self) {
         self.shared.peer_takeover.send_modify(|n| *n = n.wrapping_add(1));
-    }
-
-    /// Includes acquisition in progress and a microphone transition.
-    pub fn busy(&self) -> bool {
-        *self.shared.held.borrow() || *self.shared.suspend.borrow()
     }
 
     pub fn resume(&self) {

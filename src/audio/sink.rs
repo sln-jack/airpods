@@ -13,7 +13,7 @@ use std::os::fd::{AsRawFd, OwnedFd};
 use std::os::raw::{c_char, c_int, c_void};
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use tokio::sync::{watch, Notify};
 
@@ -46,6 +46,11 @@ struct Tx {
     frame_seq: u16,
     rtp_seq: u16,
     rtp_ts: u32,
+    sndbuf: c_int,
+    /// When the kernel last had audio queued for the radio at send time.
+    queued_since: Option<Instant>,
+    behind: bool,
+    dropped: u32,
 }
 
 struct Out {
@@ -76,7 +81,46 @@ impl Out {
 }
 
 impl Tx {
+    fn new(fd: OwnedFd, enc: EldEncoder, mtu: usize) -> Self {
+        let mut sndbuf: c_int = 0;
+        let mut size = std::mem::size_of::<c_int>() as libc::socklen_t;
+        unsafe {
+            libc::getsockopt(fd.as_raw_fd(), libc::SOL_SOCKET, libc::SO_SNDBUF, (&mut sndbuf as *mut c_int).cast(), &mut size)
+        };
+        Tx {
+            fd, enc, packet: vec![0; mtu], frame_seq: 0, rtp_seq: 0, rtp_ts: 0,
+            sndbuf, queued_since: None, behind: false, dropped: 0,
+        }
+    }
+
+    /// Bytes the kernel still holds for the controller, which takes them as
+    /// the radio delivers earlier packets.
+    fn queued(&self) -> c_int {
+        let mut free: c_int = 0;
+        unsafe { libc::ioctl(self.fd.as_raw_fd(), libc::TIOCOUTQ, &mut free) };
+        self.sndbuf - free
+    }
+
+    /// Log when the radio falls further behind than the AirPods can buffer.
+    fn track_backlog(&mut self) {
+        let queued = self.queued();
+        if queued <= 0 {
+            if self.behind {
+                let behind = self.queued_since.map_or(Duration::ZERO, |t| t.elapsed());
+                tracing::warn!("radio caught up after {behind:?}, {} packets dropped", self.dropped);
+            }
+            (self.queued_since, self.behind, self.dropped) = (None, false, 0);
+            return;
+        }
+        let since = *self.queued_since.get_or_insert_with(Instant::now);
+        if !self.behind && since.elapsed() > DELAY {
+            self.behind = true;
+            tracing::warn!("radio behind: {queued} bytes still queued after {DELAY:?}");
+        }
+    }
+
     fn send_packet(&mut self, pcm: &[i16]) {
+        self.track_backlog();
         let mut len = RTP_HEADER;
         for i in 0..FRAMES_PER_PACKET {
             let pcm = &pcm[i * FRAME_PCM..][..FRAME_PCM];
@@ -103,6 +147,8 @@ impl Tx {
             self.frame_seq = self.frame_seq.wrapping_add(FRAMES_PER_PACKET as u16);
             self.rtp_seq = self.rtp_seq.wrapping_add(1);
             self.rtp_ts = self.rtp_ts.wrapping_add(PACKET_SAMPLES);
+        } else {
+            self.dropped += 1;
         }
     }
 }
@@ -200,7 +246,7 @@ impl Sink {
         let Some(enc) = EldEncoder::new(budget) else {
             return false;
         };
-        let tx = Tx { fd, enc, packet: vec![0; mtu], frame_seq: 0, rtp_seq: 0, rtp_ts: 0 };
+        let tx = Tx::new(fd, enc, mtu);
         let mut out = self.shared.out.lock().unwrap();
         out.tx = Some(tx);
         out.push(&[]); // Send the buffered onset before asking PipeWire for more.
@@ -390,14 +436,8 @@ mod tests {
         let mut fds = [0; 2];
         assert_eq!(unsafe { libc::socketpair(libc::AF_UNIX, libc::SOCK_SEQPACKET, 0, fds.as_mut_ptr()) }, 0);
         let (ours, theirs) = unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) };
-        let tx = Tx {
-            fd: ours,
-            enc: EldEncoder::new((MTU - RTP_HEADER) / FRAMES_PER_PACKET - FRAME_HEADER).unwrap(),
-            packet: vec![0; MTU],
-            frame_seq: 0xffe,
-            rtp_seq: 7,
-            rtp_ts: 0,
-        };
+        let enc = EldEncoder::new((MTU - RTP_HEADER) / FRAMES_PER_PACKET - FRAME_HEADER).unwrap();
+        let tx = Tx { frame_seq: 0xffe, rtp_seq: 7, ..Tx::new(ours, enc, MTU) };
         let mut out = Out { tx: None, pcm: Vec::new(), probe: false };
         // 2.5 packets' worth of noise, the hardest input to fit.
         let mut x = 1u32;

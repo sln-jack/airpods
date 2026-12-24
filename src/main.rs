@@ -9,7 +9,6 @@ use bluer::{Address, Session};
 use clap::{Parser, Subcommand};
 use futures::future::OptionFuture;
 use futures::StreamExt;
-use std::collections::HashSet;
 use std::io::IsTerminal;
 use std::os::fd::{BorrowedFd, RawFd};
 use std::str::FromStr;
@@ -100,7 +99,6 @@ async fn send_packet(connection: &mut l2cap::Connection, packet: &[u8]) -> Resul
 async fn handle_packet(
     state: &DaemonState,
     priority: &mut arbitration::PriorityList,
-    admission: &mut bluez::multipoint::Admission,
     trusted_peer: Option<Address>,
     data: &[u8],
 ) {
@@ -119,7 +117,6 @@ async fn handle_packet(
         };
         info!("Arbitration {event}");
         let local = state.local_address;
-        admission.observe(local, &event);
         if event.yields_media_to_peer(local) {
             if let Some(playback) = state.a2dp.get() {
                 playback.yield_to_peer();
@@ -196,7 +193,6 @@ async fn handle_packet(
 
         parse::PacketType::EarDetection => {
             if let Some(ear) = parse::parse_ear_detection(data) {
-                admission.worn = ear.any_in_ear();
                 device_state.ear_detection = ear;
                 info!(
                     "Ear: primary={} secondary={}",
@@ -303,12 +299,7 @@ async fn disconnect_airpods(state: &DaemonState) {
     state.mic.lock().unwrap().take();
 }
 
-enum LinkEnd {
-    Closed,
-    Relink,
-}
-
-async fn recv_loop(state: &DaemonState, fd: RawFd, check_alone: bool, trusted_peer: Option<Address>) -> Result<LinkEnd> {
+async fn recv_loop(state: &DaemonState, fd: RawFd, trusted_peer: Option<Address>) -> Result<()> {
     unsafe {
         let flags = libc::fcntl(fd, libc::F_GETFL);
         libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK);
@@ -324,23 +315,8 @@ async fn recv_loop(state: &DaemonState, fd: RawFd, check_alone: bool, trusted_pe
     let mut pcm = Vec::new();
     let mut next_ts: Option<u32> = None;
     let mut priority = arbitration::PriorityList::default();
-    let mut admission = bluez::multipoint::Admission::default();
-    let mut check_alone = check_alone;
     loop {
-        let deadline = if check_alone { admission.deadline(Instant::now()) } else { None };
-        let mut ready = tokio::select! {
-            biased;
-            ready = afd.readable() => ready?,
-            Some(()) = OptionFuture::from(deadline.map(|at| tokio::time::sleep_until(at.into()))) => {
-                check_alone = false;
-                let recording = state.mic.lock().unwrap().as_ref().is_some_and(|mic| mic.streaming());
-                let busy = state.a2dp.get().is_none_or(|a2dp| a2dp.busy());
-                if admission.should_relink(recording || busy) {
-                    return Ok(LinkEnd::Relink);
-                }
-                continue;
-            }
-        };
+        let mut ready = afd.readable().await?;
         let n = match ready.try_io(|_| {
             let n = unsafe { libc::recv(fd, buf.as_mut_ptr().cast(), buf.len(), 0) };
             if n < 0 { Err(std::io::Error::last_os_error()) } else { Ok(n as usize) }
@@ -349,14 +325,14 @@ async fn recv_loop(state: &DaemonState, fd: RawFd, check_alone: bool, trusted_pe
             Err(_would_block) => continue,
         };
         if n == 0 {
-            return Ok(LinkEnd::Closed);
+            return Ok(());
         }
         let data = &buf[..n];
         if !audio::is_audio(data) {
             if audio::is_reply(data) {
                 state.mic_reply.notify_one();
             }
-            handle_packet(state, &mut priority, &mut admission, trusted_peer, data).await;
+            handle_packet(state, &mut priority, trusted_peer, data).await;
             continue;
         }
         *state.last_audio.lock().unwrap() = Instant::now();
@@ -576,7 +552,6 @@ async fn follow(state: Arc<DaemonState>, session: Session, adapter: bluer::Adapt
         Ok(changes) => Box::pin(changes),
         Err(e) => return error!("Cannot watch for AirPods: {:#}", e),
     };
-    let mut checked = HashSet::new();
     loop {
         let Ok(Some(airpods)) = bluez::find_connected_airpods(&adapter).await else {
             changes.next().await;
@@ -584,19 +559,16 @@ async fn follow(state: Arc<DaemonState>, session: Session, adapter: bluer::Adapt
         };
         info!("AirPods connected: {}", airpods.name);
         let attached = connect_airpods(&state, &session, &airpods.address.to_string()).await;
-        let mut relink = false;
         if let Ok(playback) = attached {
             let fd = state.l2cap_connection.read().await.as_ref().map(|c| c.fd());
             let a2dp = state.a2dp.get().filter(|_| playback);
-            let check_alone = playback && checked.insert(airpods.address);
             let trusted_peer = match adapter.device(airpods.address) {
                 Ok(d) if d.is_paired().await.unwrap_or(false) && d.is_trusted().await.unwrap_or(false) => Some(airpods.address),
                 _ => None,
             };
             tokio::select! {
-                Some(end) = OptionFuture::from(fd.map(|fd| recv_loop(&state, fd, check_alone, trusted_peer))) => match end {
-                    Ok(LinkEnd::Relink) => relink = true,
-                    Ok(LinkEnd::Closed) => info!("Control channel closed"),
+                Some(end) = OptionFuture::from(fd.map(|fd| recv_loop(&state, fd, trusted_peer))) => match end {
+                    Ok(()) => info!("Control channel closed"),
                     Err(e) => warn!("L2CAP error: {e}"),
                 },
                 Some(()) = OptionFuture::from(a2dp.map(|a2dp| a2dp.lost())) => info!("Playback stream closed"),
@@ -604,20 +576,6 @@ async fn follow(state: Arc<DaemonState>, session: Session, adapter: bluer::Adapt
             }
         }
         disconnect_airpods(&state).await;
-        if relink {
-            info!("Multipoint: worn, idle and alone for 6 s; reconnecting once");
-            match adapter.device(airpods.address) {
-                Ok(device) => {
-                    if let Err(e) = relink_once(&device).await {
-                        warn!("Multipoint reconnect ended: {e:#}");
-                    }
-                }
-                Err(e) => warn!("Multipoint device unavailable: {e}"),
-            }
-            // The new link goes through normal discovery. Do not force yet
-            // another disconnect just to select our preferred codec.
-            continue;
-        }
         match attached {
             Ok(_) => sleep(RETRY_DELAY).await,
             // Try again when they next connect, not in a loop.
@@ -627,16 +585,6 @@ async fn follow(state: Arc<DaemonState>, session: Session, adapter: bluer::Adapt
             }
         }
     }
-}
-
-async fn relink_once(device: &bluer::Device) -> Result<()> {
-    anyhow::ensure!(device.is_connected().await?, "device already left");
-    bluez::disconnect_device(device).await?;
-    sleep(Duration::from_secs(1)).await;
-    if !device.is_connected().await? {
-        bluez::connect_device(device).await?;
-    }
-    Ok(())
 }
 
 /// Ask BlueZ to connect the first paired AirPods in range.
