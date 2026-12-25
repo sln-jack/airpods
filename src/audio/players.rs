@@ -3,89 +3,39 @@
 mod fallback;
 pub(crate) use fallback::FallbackMonitor;
 
-use anyhow::{Context, Result};
+use super::graph::{Graph, Model, Node};
+use anyhow::Result;
 use futures::{stream::FuturesUnordered, StreamExt};
-use serde::Deserialize;
-use serde_json::Value;
 use std::collections::{BTreeSet, HashMap, HashSet};
-use std::io::Write;
-use std::process::Stdio;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
-use tokio::io::{AsyncBufReadExt, BufReader};
-use tokio::process::Command;
 use tokio::sync::watch;
 use zbus::fdo::{DBusProxy, PropertiesProxy};
 use zbus::{Connection, Proxy};
 
-#[derive(Clone, Deserialize)]
-struct Input {
-    index: u32,
-    sink: u32,
-    client: Option<Value>,
-    corked: bool,
-    #[serde(default)]
-    mute: bool,
-    properties: HashMap<String, Value>,
+const SINK: &str = "airpods_output";
+
+/// Running streams that feed the AirPods sink.
+fn inputs(model: &Model) -> impl Iterator<Item = (u32, &Node)> {
+    let sink = model.sink(SINK);
+    model
+        .streams()
+        .filter(move |(id, n)| n.running && model.outputs(*id).any(|output| Some(output) == sink))
 }
 
-fn number(value: &Value) -> Option<u32> {
-    value
-        .as_str()
-        .and_then(|s| s.parse().ok())
-        .or_else(|| value.as_u64()?.try_into().ok())
-}
-
-impl Input {
-    fn serial(&self) -> Option<u32> {
-        self.properties.get("object.serial").and_then(number)
-    }
-
-    fn process_id(&self, clients: &HashMap<u32, u32>) -> Option<u32> {
-        self.properties
-            .get("application.process.id")
-            .and_then(number)
-            .or_else(|| {
-                clients
-                    .get(&self.client.as_ref().and_then(number)?)
-                    .copied()
-            })
-    }
-
-    fn can_reclaim(&self) -> bool {
-        !self.corked
-            && !matches!(
-                self.properties.get("media.role").and_then(Value::as_str),
-                Some(
-                    "event" | "Event" | "notification" | "Notification" | "animation" | "Animation"
-                )
-            )
-    }
-}
-
-async fn list<T: serde::de::DeserializeOwned>(kind: &str) -> Result<Vec<T>> {
-    let output = tokio::time::timeout(
-        Duration::from_secs(2),
-        Command::new("pactl")
-            .args(["-f", "json", "list", kind])
-            .kill_on_drop(true)
-            .output(),
-    )
-    .await??;
-    anyhow::ensure!(output.status.success(), "pactl list {kind} failed");
-    Ok(serde_json::from_slice(&output.stdout)?)
+fn serials(model: &Model) -> BTreeSet<u64> {
+    inputs(model).map(|(_, n)| n.serial()).collect()
 }
 
 #[derive(Default, Clone)]
 struct Snapshot {
-    available: bool,
-    inputs: Vec<Input>,
+    /// None while PipeWire can't be observed.
+    model: Option<Model>,
     play: u64,
 }
 
 pub(crate) struct Inputs {
     state: watch::Sender<Snapshot>,
-    paused: watch::Sender<BTreeSet<u32>>,
+    paused: watch::Sender<BTreeSet<u64>>,
     task: tokio::task::JoinHandle<()>,
     players: Option<tokio::task::JoinHandle<()>>,
 }
@@ -99,44 +49,17 @@ impl Drop for Inputs {
     }
 }
 
-async fn stream_policy(session: String) -> Result<()> {
-    let mut script = tempfile::Builder::new()
-        .prefix("airpods-")
-        .suffix(".lua")
-        .tempfile()?;
-    script.write_all(include_bytes!("hold-streams.lua"))?;
-    let status = Command::new("wpexec")
-        .arg(script.path())
-        .arg(serde_json::json!({ "session": session }).to_string())
-        .status()
-        .await?;
-    anyhow::ensure!(status.success(), "wpexec exited with {status}");
-    Ok(())
-}
-
 impl Inputs {
-    pub fn monitor(sink: &super::sink::Sink) -> Self {
-        static NEXT: AtomicU64 = AtomicU64::new(0);
-        let session = format!(
-            "{}-{}",
-            std::process::id(),
-            NEXT.fetch_add(1, Ordering::Relaxed)
-        );
-        sink.set_policy_property(c"airpods.handoff.session", &session);
-        tokio::spawn(async move {
-            if let Err(e) = stream_policy(session).await {
-                tracing::warn!("Per-stream PipeWire pause unavailable: {e}");
-            }
-        });
+    pub fn monitor() -> Self {
         let (state, _) = watch::channel(Snapshot::default());
         let (paused, _) = watch::channel(BTreeSet::new());
         let (tx, held) = (state.clone(), paused.clone());
         let task = tokio::spawn(async move {
             loop {
                 if let Err(e) = observe(&tx, &held).await {
-                    tracing::debug!("AirPods stream observation unavailable: {e}");
+                    tracing::debug!("AirPods stream observation unavailable: {e:#}");
                 }
-                tx.send_modify(|s| s.available = false);
+                tx.send_modify(|s| s.model = None);
                 held.send_modify(BTreeSet::clear);
                 tokio::time::sleep(Duration::from_secs(1)).await;
             }
@@ -149,12 +72,8 @@ impl Inputs {
         }
     }
 
-    pub fn paused_streams(&self) -> watch::Receiver<BTreeSet<u32>> {
-        self.paused.subscribe()
-    }
-
     pub fn available(&self) -> bool {
-        self.state.borrow().available
+        self.state.borrow().model.is_some()
     }
 
     pub fn after_takeover(&mut self) -> impl std::future::Future<Output = ()> + Send + 'static {
@@ -167,22 +86,14 @@ impl Inputs {
         let (tx, paused) = (self.state.clone(), self.paused.clone());
         self.players = Some(tokio::spawn(async move {
             let mut rx = tx.subscribe();
-            let initial = if baseline.available {
-                baseline.inputs
-            } else {
-                let Ok(snapshot) = rx.wait_for(|s| s.available).await else {
-                    return;
-                };
-                snapshot.inputs.clone()
+            let initial = match baseline.model {
+                Some(model) => serials(&model),
+                None => match rx.wait_for(|s| s.model.is_some()).await {
+                    Ok(snapshot) => snapshot.model.as_ref().map(serials).unwrap_or_default(),
+                    Err(_) => return,
+                },
             };
-            paused.send_modify(|held| {
-                held.extend(
-                    initial
-                        .iter()
-                        .filter(|i| !i.corked)
-                        .filter_map(Input::serial),
-                )
-            });
+            paused.send_modify(|held| held.extend(&initial));
             if let Err(e) = watch_players(&initial, &tx, &paused).await {
                 tracing::debug!("AirPods media player controls unavailable: {e}");
             }
@@ -193,60 +104,36 @@ impl Inputs {
     }
 }
 
-async fn observe(
-    tx: &watch::Sender<Snapshot>,
-    paused: &watch::Sender<BTreeSet<u32>>,
-) -> Result<()> {
-    let mut child = Command::new("pactl")
-        .arg("subscribe")
-        .env("LC_ALL", "C")
-        .stdout(Stdio::piped())
-        .kill_on_drop(true)
-        .spawn()?;
-    let mut events = BufReader::new(child.stdout.take().unwrap()).lines();
-    #[derive(Deserialize)]
-    struct Output {
-        name: String,
-        index: u32,
-    }
-    let sink = list::<Output>("sinks")
-        .await?
-        .into_iter()
-        .find(|s| s.name == "airpods_output")
-        .context("missing AirPods sink")?
-        .index;
+async fn observe(tx: &watch::Sender<Snapshot>, paused: &watch::Sender<BTreeSet<u64>>) -> Result<()> {
+    let mut graph = Graph::connect().await?;
+    let mut wanted = paused.subscribe();
     loop {
-        let inputs: Vec<_> = list::<Input>("sink-inputs")
-            .await?
-            .into_iter()
-            .filter(|i| i.sink == sink)
-            .collect();
+        let model = graph.model().clone();
+        let sink = model.sink(SINK);
+        let current = serials(&model);
         paused.send_if_modified(|held| {
             let count = held.len();
-            held.retain(|id| inputs.iter().any(|i| !i.corked && i.serial() == Some(*id)));
+            held.retain(|serial| current.contains(serial));
             held.len() != count
         });
+        // A stream that also plays elsewhere has to keep running.
+        let exclusive: BTreeSet<_> = inputs(&model)
+            .filter(|(id, _)| model.outputs(*id).all(|output| Some(output) == sink))
+            .map(|(_, n)| n.serial())
+            .collect();
+        graph.hold(wanted.borrow_and_update().intersection(&exclusive).copied().collect());
         tx.send_modify(|s| {
-            if s.available
-                && inputs.iter().filter(|i| i.can_reclaim()).any(|i| {
-                    !s.inputs
-                        .iter()
-                        .any(|old| old.index == i.index && old.can_reclaim())
-                })
-            {
-                s.play = s.play.wrapping_add(1);
+            if let Some(old) = &s.model {
+                let old = serials(old);
+                if inputs(&model).any(|(_, n)| n.is_media() && !old.contains(&n.serial())) {
+                    s.play = s.play.wrapping_add(1);
+                }
             }
-            s.inputs = inputs;
-            s.available = true;
+            s.model = Some(model);
         });
-        loop {
-            let event = events
-                .next_line()
-                .await?
-                .context("pactl subscription ended")?;
-            if event.contains(" on sink-input #") {
-                break;
-            }
+        tokio::select! {
+            result = graph.changed() => result?,
+            result = wanted.changed() => result?,
         }
     }
 }
@@ -271,50 +158,24 @@ fn ancestors(mut pid: u32) -> HashSet<u32> {
     chain
 }
 
-async fn client_pids() -> HashMap<u32, u32> {
-    #[derive(Deserialize)]
-    struct Client {
-        index: u32,
-        properties: HashMap<String, Value>,
-    }
-    list::<Client>("clients")
-        .await
-        .unwrap_or_default()
-        .into_iter()
-        .filter_map(|c| {
-            Some((
-                c.index,
-                c.properties
-                    .get("application.process.id")
-                    .and_then(number)?,
-            ))
-        })
-        .collect()
-}
-
 async fn watch_players(
-    inputs: &[Input],
+    initial: &BTreeSet<u64>,
     state: &watch::Sender<Snapshot>,
-    paused: &watch::Sender<BTreeSet<u32>>,
+    paused: &watch::Sender<BTreeSet<u64>>,
 ) -> Result<()> {
-    let Some(first) = inputs.first() else {
-        return Ok(());
-    };
-    let current = list::<Input>("sink-inputs").await?;
-    let clients = client_pids().await;
-    let mut owners = HashMap::<u32, HashSet<u32>>::new();
+    let mut owners = HashMap::<u32, HashSet<u64>>::new();
     let mut other_outputs = HashSet::new();
-    for input in current.iter().filter(|i| !i.corked) {
-        let pid = input.process_id(&clients);
-        let Some(pid) = pid else { continue };
-        if input.sink != first.sink {
-            other_outputs.extend(ancestors(pid));
-        } else if inputs
-            .iter()
-            .any(|old| old.index == input.index && !old.corked)
-        {
-            for ancestor in ancestors(pid) {
-                owners.entry(ancestor).or_default().insert(input.index);
+    if let Some(model) = &state.borrow().model {
+        let current = serials(model);
+        for (_, node) in model.streams().filter(|(_, n)| n.running) {
+            let Some(pid) = model.process_id(node) else { continue };
+            let serial = node.serial();
+            if !current.contains(&serial) {
+                other_outputs.extend(ancestors(pid));
+            } else if initial.contains(&serial) {
+                for ancestor in ancestors(pid) {
+                    owners.entry(ancestor).or_default().insert(serial);
+                }
             }
         }
     }
@@ -347,18 +208,7 @@ async fn watch_players(
             let exclusive = !other_outputs.contains(&pid);
             players.push(async move {
                 if pause_until_play(conn, owner, streams, state, exclusive).await? {
-                    let snapshot = state.borrow().clone();
-                    paused.send_modify(|held| {
-                        for input in snapshot
-                            .inputs
-                            .iter()
-                            .filter(|i| streams.contains(&i.index))
-                        {
-                            if let Some(serial) = input.serial() {
-                                held.remove(&serial);
-                            }
-                        }
-                    });
+                    paused.send_modify(|held| held.retain(|serial| !streams.contains(serial)));
                     state.send_modify(|s| s.play = s.play.wrapping_add(1));
                 }
                 Ok::<(), anyhow::Error>(())
@@ -376,7 +226,7 @@ async fn watch_players(
 async fn pause_until_play(
     conn: &Connection,
     owner: String,
-    inputs: &HashSet<u32>,
+    streams: &HashSet<u64>,
     state: &watch::Sender<Snapshot>,
     exclusive: bool,
 ) -> Result<bool> {
@@ -426,9 +276,9 @@ async fn pause_until_play(
             && status == "Playing"
             && state
                 .borrow()
-                .inputs
-                .iter()
-                .any(|i| inputs.contains(&i.index))
+                .model
+                .as_ref()
+                .is_some_and(|m| inputs(m).any(|(_, n)| streams.contains(&n.serial())))
             && player.get_property::<String>("PlaybackStatus").await? == "Playing"
         {
             return Ok(true);

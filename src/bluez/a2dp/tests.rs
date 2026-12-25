@@ -1,5 +1,5 @@
 use super::*;
-use crate::audio::players::FallbackMonitor;
+use crate::audio::{graph::Graph, players::FallbackMonitor};
 use std::os::unix::net::UnixDatagram;
 use std::process::Stdio;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -254,16 +254,7 @@ async fn isolated_pipewire_and_mock_transport() {
         "a raw producer kept advancing while the phone had the AirPods"
     );
     // A separate output and its media are independent of the AirPods clock.
-    let dac = tokio::process::Command::new("pactl")
-        .args(["load-module", "module-null-sink", "sink_name=other_output"])
-        .output()
-        .await
-        .unwrap();
-    assert!(
-        dac.status.success(),
-        "{}",
-        String::from_utf8_lossy(&dac.stderr)
-    );
+    null_sink("other_output").await;
     play_alsa("other_output").await;
     assert_eq!(calls.acquire.load(Ordering::SeqCst), 1);
     let mut alert = raw_player("Notification");
@@ -375,12 +366,7 @@ async fn isolated_pipewire_and_mock_transport() {
     // negotiation as the long-lived desktop client in the captured graph.
     // Move an already-running ALSA stream onto the sink as happened with
     // gridview, then start a second media client alongside it.
-    let set_default = tokio::process::Command::new("pactl")
-        .args(["set-default-sink", "other_output"])
-        .status()
-        .await
-        .unwrap();
-    assert!(set_default.success());
+    set_default("other_output").await;
     let mut background = tokio::process::Command::new("ffmpeg")
         .args([
             "-nostdin",
@@ -395,32 +381,23 @@ async fn isolated_pipewire_and_mock_transport() {
         .kill_on_drop(true)
         .spawn()
         .unwrap();
+    let mut graph = Graph::connect().await.unwrap();
     let id = timeout(Duration::from_secs(4), async {
         loop {
-            let result = tokio::process::Command::new("pactl")
-                .args(["-f", "json", "list", "sink-inputs"])
-                .output()
-                .await
-                .unwrap();
-            let rows: Vec<serde_json::Value> = serde_json::from_slice(&result.stdout).unwrap();
-            if let Some(id) = rows.iter().find_map(|r| {
-                (r["properties"]["node.name"] == "alsa_playback.ffmpeg")
-                    .then(|| r["index"].as_u64())
-                    .flatten()
-            }) {
-                break id.to_string();
+            let id = graph
+                .model()
+                .streams()
+                .find(|(_, n)| n.running && n.prop("node.name") == Some("alsa_playback.ffmpeg"))
+                .map(|(id, _)| id.to_string());
+            if let Some(id) = id {
+                break id;
             }
-            sleep(Duration::from_millis(30)).await;
+            graph.changed().await.unwrap();
         }
     })
     .await
     .expect("background ALSA stream must register");
-    assert!(tokio::process::Command::new("pactl")
-        .args(["move-sink-input", &id, "airpods_output"])
-        .status()
-        .await
-        .unwrap()
-        .success());
+    command("pw-metadata", &["-n", "default", &id, "target.object", "airpods_output"]).await;
     play_alsa("airpods_output").await;
     assert_eq!(
         calls.acquire.load(Ordering::SeqCst),
@@ -428,7 +405,27 @@ async fn isolated_pipewire_and_mock_transport() {
         "ALSA media never reached the transport"
     );
     background.kill().await.unwrap();
+
+    // A held stream has to run again on the fallback once the AirPods are gone.
+    let mut stranded = raw_player("Music");
+    let mut stdin = stranded.stdin.take().unwrap();
+    timeout(Duration::from_secs(4), stdin.write_all(&tone))
+        .await
+        .unwrap()
+        .unwrap();
+    shared.peer_takeover.send_replace(3);
+    let _ = timeout(Duration::from_millis(500), stdin.write_all(&held_pcm)).await;
+    assert!(
+        timeout(Duration::from_millis(600), stdin.write_all(short_pcm))
+            .await
+            .is_err(),
+        "the stream was not held"
+    );
     task.abort();
+    timeout(Duration::from_secs(4), stdin.write_all(&tone))
+        .await
+        .expect("a held stream stayed paused after the AirPods disappeared")
+        .unwrap();
 }
 
 async fn command(tool: &str, args: &[&str]) -> String {
@@ -441,14 +438,41 @@ async fn command(tool: &str, args: &[&str]) -> String {
     String::from_utf8(out.stdout).unwrap().trim().to_owned()
 }
 
-fn pulse_player(args: &[&str]) -> tokio::process::Child {
+async fn null_sink(name: &str) {
+    let props = format!(
+        "{{ factory.name=support.null-audio-sink node.name={name} media.class=Audio/Sink \
+         audio.position=[FL FR] object.linger=true }}"
+    );
+    command("pw-cli", &["create-node", "adapter", &props]).await;
+}
+
+async fn set_default(sink: &str) {
+    let value = format!(r#"{{"name":"{sink}"}}"#);
+    let key = "default.configured.audio.sink";
+    command("pw-metadata", &["-n", "default", "0", key, &value, "Spa:String:JSON"]).await;
+}
+
+async fn wait_for_default(sink: &str) {
+    let value = format!(r#"{{"name":"{sink}"}}"#);
+    let mut graph = Graph::connect().await.unwrap();
+    timeout(Duration::from_secs(4), async {
+        while graph.model().metadata(0, "default.audio.sink") != Some(&value) {
+            graph.changed().await.unwrap();
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("{sink} never became the default"));
+}
+
+fn file_player(args: &[&str]) -> tokio::process::Child {
     use std::io::{Seek, Write};
     let mut media = tempfile::tempfile().unwrap();
-    media.write_all(&stereo_tone().repeat(10)).unwrap();
+    media.write_all(&stereo_tone().repeat(20)).unwrap();
     media.rewind().unwrap();
-    Command::new("pacat")
-        .args(["--playback", "--raw", "--rate=48000", "--channels=2"])
+    Command::new("pw-cat")
+        .args(["--playback", "--raw", "--rate=48000", "--channels=2", "--format=s16"])
         .args(args)
+        .arg("-")
         .stdin(media)
         .kill_on_drop(true)
         .spawn()
@@ -462,14 +486,11 @@ async fn isolated_desk_return() {
         std::env::var("AIRPODS_PRIVATE_AUDIO_TEST").as_deref(),
         Ok("1")
     );
-    command(
-        "pactl",
-        &["load-module", "module-null-sink", "sink_name=desk_dac"],
-    )
-    .await;
-    command("pactl", &["set-default-sink", "desk_dac"]).await;
+    null_sink("desk_dac").await;
+    set_default("desk_dac").await;
+    wait_for_default("desk_dac").await;
     let mut monitor = FallbackMonitor::subscribe().await.unwrap();
-    let mut speaker_music = pulse_player(&[]);
+    let mut speaker_music = file_player(&[]);
     assert!(
         timeout(Duration::from_millis(400), monitor.next_play())
             .await
@@ -478,21 +499,10 @@ async fn isolated_desk_return() {
     );
     speaker_music.kill().await.unwrap();
     // WirePlumber remembers the selected device after it goes out of range.
-    command(
-        "pw-metadata",
-        &[
-            "-n",
-            "default",
-            "0",
-            "default.configured.audio.sink",
-            r#"{"name":"airpods_output"}"#,
-            "Spa:String:JSON",
-        ],
-    )
-    .await;
-    assert_eq!(command("pactl", &["get-default-sink"]).await, "desk_dac");
-    let mut alert = pulse_player(&["--property=media.role=event"]);
-    let mut pinned = pulse_player(&["--device=desk_dac"]);
+    set_default("airpods_output").await;
+    wait_for_default("desk_dac").await;
+    let mut alert = file_player(&["--media-role=event"]);
+    let mut pinned = file_player(&["--target=desk_dac"]);
     assert!(
         timeout(Duration::from_millis(500), monitor.next_play())
             .await
@@ -501,7 +511,7 @@ async fn isolated_desk_return() {
     );
     alert.kill().await.unwrap();
     pinned.kill().await.unwrap();
-    let mut music = pulse_player(&["--property=media.role=music"]);
+    let mut music = file_player(&["--media-role=music"]);
     timeout(Duration::from_secs(4), monitor.next_play())
         .await
         .expect("a fresh Play on the fallback DAC must request the buds")
@@ -538,10 +548,13 @@ async fn isolated_desk_return() {
     .await
     .expect("running default media must reach the Bluetooth transport without a second Play");
     assert_eq!(&packet[..2], &[0x80, 96]);
-    assert_eq!(
-        command("pactl", &["get-default-sink"]).await,
-        "airpods_output"
-    );
+    wait_for_default("airpods_output").await;
     task.abort();
+    assert!(
+        timeout(Duration::from_secs(1), monitor.next_play())
+            .await
+            .is_err(),
+        "falling back to the speakers was mistaken for a fresh Play"
+    );
     music.kill().await.unwrap();
 }

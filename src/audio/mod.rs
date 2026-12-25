@@ -2,6 +2,7 @@
 //! (message type 0x58), decoded and exposed as a PipeWire source.
 
 pub mod eld;
+pub(crate) mod graph;
 pub mod mic;
 pub(crate) mod players;
 pub mod pw;

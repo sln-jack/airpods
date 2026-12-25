@@ -259,10 +259,6 @@ impl Sink {
         out.pcm.clear();
     }
 
-    pub(crate) fn set_policy_property(&self, key: &std::ffi::CStr, value: &str) {
-        self.stream.set_property(key, &std::ffi::CString::new(value).expect("numeric handoff property"));
-    }
-
     /// Run one graph cycle to sample PCM or feed an acquired transport.
     pub fn cycle(&self) {
         self.stream.locked(|| unsafe { pw::pw_stream_trigger_process(self.stream.ptr) });
@@ -306,34 +302,6 @@ unsafe fn apply_controls(shared: &Shared) {
     );
 }
 
-/// Channel volumes and mute from a Props object, where present.
-unsafe fn parse_props<'a>(pod: *const u32) -> (Option<&'a [f32]>, Option<bool>) {
-    let w = std::slice::from_raw_parts(pod, 2 + (*pod as usize).div_ceil(4));
-    let (mut volumes, mut mute) = (None, None);
-    if w[1] != pw::POD_OBJECT {
-        return (volumes, mute);
-    }
-    // Skip the pod header and the object's type and id; each property is then
-    // key, flags, value size, value type, value (padded to 8 bytes).
-    let mut i = 4;
-    while i + 4 <= w.len() {
-        let (key, size, ty) = (w[i], w[i + 2] as usize, w[i + 3]);
-        let body = i + 4;
-        if body + size.div_ceil(4) > w.len() {
-            break;
-        }
-        match (key, ty) {
-            (pw::PROP_CHANNEL_VOLUMES, pw::POD_ARRAY) if size >= 8 && w[body + 1] == pw::POD_FLOAT => {
-                volumes = Some(std::slice::from_raw_parts(w[body + 2..].as_ptr().cast(), (size - 8) / 4));
-            }
-            (pw::PROP_MUTE, pw::POD_BOOL) if size >= 4 => mute = Some(w[body] != 0),
-            _ => {}
-        }
-        i = body + size.div_ceil(8) * 2;
-    }
-    (volumes, mute)
-}
-
 /// Volume and mute set through PipeWire, and latency updates. Re-setting the
 /// controls from here replaces the original change, which would have scaled
 /// the samples.
@@ -353,7 +321,7 @@ unsafe extern "C" fn on_param_changed(data: *mut c_void, id: u32, param: *const 
     if id != pw::PARAM_PROPS || param.is_null() || !known {
         return;
     }
-    let (volumes, mute) = parse_props(param);
+    let (volumes, mute) = pw::parse_props(param);
     if let Some(volumes) = volumes {
         let max = volumes.iter().fold(0f32, |a, &v| a.max(v));
         let device = (max.cbrt() * VOLUME_MAX).round().min(VOLUME_MAX) as u16;
@@ -480,10 +448,10 @@ mod tests {
             pw::PROP_MUTE, 0, 4, pw::POD_BOOL, 1, 0,
             pw::PROP_CHANNEL_VOLUMES, 0, 16, pw::POD_ARRAY, 4, pw::POD_FLOAT, l, r,
         ];
-        let (volumes, mute) = unsafe { parse_props(pod.as_ptr()) };
+        let (volumes, mute) = unsafe { pw::parse_props(pod.as_ptr()) };
         assert_eq!(volumes, Some(&[0.5f32, 0.25][..]));
         assert_eq!(mute, Some(true));
         let empty = [8, pw::POD_OBJECT, 0x40002, pw::PARAM_PROPS];
-        assert_eq!(unsafe { parse_props(empty.as_ptr()) }, (None, None));
+        assert_eq!(unsafe { pw::parse_props(empty.as_ptr()) }, (None, None));
     }
 }

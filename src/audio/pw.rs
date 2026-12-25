@@ -74,20 +74,22 @@ pub struct SpaChunk {
 }
 
 #[repr(C)]
-struct DictItem { key: *const c_char, value: *const c_char }
+pub struct DictItem { pub key: *const c_char, pub value: *const c_char }
 #[repr(C)]
-struct Dict { flags: u32, count: u32, items: *const DictItem }
+pub struct Dict { pub flags: u32, pub count: u32, pub items: *const DictItem }
 
 #[link(name = "pipewire-0.3")]
 extern "C" {
-    fn pw_init(argc: *mut c_int, argv: *mut *mut *mut c_char);
-    fn pw_thread_loop_new(name: *const c_char, props: *const c_void) -> *mut c_void;
-    fn pw_thread_loop_get_loop(tl: *mut c_void) -> *mut c_void;
-    fn pw_thread_loop_start(tl: *mut c_void) -> c_int;
-    fn pw_thread_loop_stop(tl: *mut c_void);
-    fn pw_thread_loop_lock(tl: *mut c_void);
-    fn pw_thread_loop_unlock(tl: *mut c_void);
-    fn pw_thread_loop_destroy(tl: *mut c_void);
+    pub fn pw_init(argc: *mut c_int, argv: *mut *mut *mut c_char);
+    pub fn pw_thread_loop_new(name: *const c_char, props: *const c_void) -> *mut c_void;
+    pub fn pw_thread_loop_get_loop(tl: *mut c_void) -> *mut c_void;
+    pub fn pw_thread_loop_start(tl: *mut c_void) -> c_int;
+    pub fn pw_thread_loop_stop(tl: *mut c_void);
+    pub fn pw_thread_loop_lock(tl: *mut c_void);
+    pub fn pw_thread_loop_unlock(tl: *mut c_void);
+    pub fn pw_thread_loop_destroy(tl: *mut c_void);
+    pub fn pw_thread_loop_signal(tl: *mut c_void, wait_for_accept: bool);
+    pub fn pw_thread_loop_timed_wait(tl: *mut c_void, max_seconds: c_int) -> c_int;
     fn pw_properties_new_string(s: *const c_char) -> *mut c_void;
     fn pw_stream_new_simple(
         lp: *mut c_void,
@@ -104,7 +106,6 @@ extern "C" {
         params: *const *const u32,
         n_params: u32,
     ) -> c_int;
-    fn pw_stream_update_properties(s: *mut c_void, props: *const Dict) -> c_int;
     fn pw_stream_destroy(s: *mut c_void);
     pub fn pw_stream_dequeue_buffer(s: *mut c_void) -> *mut PwBuffer;
     pub fn pw_stream_queue_buffer(s: *mut c_void, b: *mut PwBuffer) -> c_int;
@@ -188,12 +189,6 @@ impl Stream {
             && pw_thread_loop_start(self.thread_loop) >= 0
     }
 
-    pub fn set_property(&self, key: &std::ffi::CStr, value: &std::ffi::CStr) {
-        let item = DictItem { key: key.as_ptr(), value: value.as_ptr() };
-        let dict = Dict { flags: 0, count: 1, items: &item };
-        self.locked(|| unsafe { pw_stream_update_properties(self.ptr, &dict) });
-    }
-
     /// Run `f` holding the loop lock, as stream calls from other threads require.
     pub fn locked<R>(&self, f: impl FnOnce() -> R) -> R {
         unsafe { pw_thread_loop_lock(self.thread_loop) };
@@ -211,6 +206,34 @@ impl Drop for Stream {
             pw_thread_loop_destroy(self.thread_loop);
         }
     }
+}
+
+/// Channel volumes and mute from a Props object, where present.
+pub unsafe fn parse_props<'a>(pod: *const u32) -> (Option<&'a [f32]>, Option<bool>) {
+    let w = std::slice::from_raw_parts(pod, 2 + (*pod as usize).div_ceil(4));
+    let (mut volumes, mut mute) = (None, None);
+    if w[1] != POD_OBJECT {
+        return (volumes, mute);
+    }
+    // Skip the pod header and the object's type and id; each property is then
+    // key, flags, value size, value type, value (padded to 8 bytes).
+    let mut i = 4;
+    while i + 4 <= w.len() {
+        let (key, size, ty) = (w[i], w[i + 2] as usize, w[i + 3]);
+        let body = i + 4;
+        if body + size.div_ceil(4) > w.len() {
+            break;
+        }
+        match (key, ty) {
+            (PROP_CHANNEL_VOLUMES, POD_ARRAY) if size >= 8 && w[body + 1] == POD_FLOAT => {
+                volumes = Some(std::slice::from_raw_parts(w[body + 2..].as_ptr().cast(), (size - 8) / 4));
+            }
+            (PROP_MUTE, POD_BOOL) if size >= 4 => mute = Some(w[body] != 0),
+            _ => {}
+        }
+        i = body + size.div_ceil(8) * 2;
+    }
+    (volumes, mute)
 }
 
 /// SPA_PARAM_Latency object: an input port that plays its samples `ns` later.

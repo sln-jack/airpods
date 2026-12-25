@@ -32,7 +32,7 @@ const RECONNECT: Duration = Duration::from_secs(15);
 /// How long the stream keeps running through a pause. Restarting it costs
 /// 200-550 ms for the AirPods to leave sniff mode and accept AVDTP Start,
 /// which every play after a pause would pay.
-const PAUSE_HOLD: Duration = Duration::from_secs(30);
+const PAUSE_HOLD: Duration = Duration::from_secs(if cfg!(test) { 3 } else { 30 });
 
 #[zbus::proxy(interface = "org.bluez.MediaTransport1", default_service = "org.bluez")]
 trait MediaTransport {
@@ -120,8 +120,7 @@ async fn play(conn: Connection, path: OwnedObjectPath, shared: &Shared) -> Resul
     let wake = sink.changed();
     let mut suspend = shared.suspend.subscribe();
     let mut peer = shared.peer_takeover.subscribe();
-    let mut inputs = shared.multipoint.then(|| crate::audio::players::Inputs::monitor(&sink));
-    let mut paused_streams = inputs.as_ref().map(|i| i.paused_streams());
+    let mut inputs = shared.multipoint.then(crate::audio::players::Inputs::monitor);
     let mut fresh_play = None;
     let mut graph_stopped = false;
     let mut state = transport.receive_state_changed().await;
@@ -191,11 +190,6 @@ async fn play(conn: Connection, path: OwnedObjectPath, shared: &Shared) -> Resul
             _ = cycle.tick(), if acquired || (shared.multipoint && streaming && !suspended && fresh_play.is_none()) => {
                 // A paused graph doesn't run, so the silence is sent directly.
                 if streaming { sink.cycle() } else { sink.send_silence() }
-            }
-            Some(Ok(())) = OptionFuture::from(paused_streams.as_mut().map(|rx| rx.changed())) => {
-                let held = paused_streams.as_mut().unwrap().borrow_and_update();
-                let serials = held.iter().map(u32::to_string).collect::<Vec<_>>().join(" ");
-                sink.set_policy_property(c"airpods.handoff.paused", &serials);
             }
             _ = wake.notified() => {}
             _ = suspend.changed() => {}
